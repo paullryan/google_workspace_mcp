@@ -33,6 +33,8 @@ from auth.credential_store import (
 )
 from auth.gateway_identity import normalize_principal_email
 from auth.oauth_config import (
+    account_not_connected_message,
+    is_no_interactive_auth,
     is_oauth21_enabled,
     is_stateless_mode,
     is_trust_gateway_identity,
@@ -1519,6 +1521,11 @@ async def get_authenticated_google_service(
         logger.info(
             f"[{tool_name}] Valid email '{user_google_email}' provided, initiating auth flow."
         )
+
+        if is_no_interactive_auth():
+            raise GoogleAuthenticationError(
+                account_not_connected_message(user_google_email)
+            )
 
         redirect_uri = get_oauth_redirect_uri()
         # Only stdio legacy OAuth depends on the standalone callback server; the

@@ -32,8 +32,10 @@ from auth.mcp_session_middleware import MCPSessionMiddleware
 from auth.oauth21_session_store import set_auth_provider
 from auth.oauth_config import (
     is_oauth21_enabled,
+    account_not_connected_message,
     is_external_oauth21_provider,
     get_oauth_config,
+    is_no_interactive_auth,
     is_trust_gateway_identity,
 )
 from auth.oauth_proxy_config import (
@@ -1155,6 +1157,9 @@ async def start_google_auth(
             "Authenticate through your MCP client's OAuth 2.1 flow and retry the "
             "original tool."
         )
+
+    if is_no_interactive_auth():
+        return account_not_connected_message(user_google_email or None)
 
     if is_trust_gateway_identity():
         user_google_email = await get_verified_gateway_principal()

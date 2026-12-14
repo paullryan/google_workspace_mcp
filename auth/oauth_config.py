@@ -678,6 +678,31 @@ def is_stateless_mode() -> bool:
     return get_oauth_config().stateless_mode
 
 
+def is_no_interactive_auth() -> bool:
+    """Check whether interactive authorization is disabled.
+
+    With ``WORKSPACE_MCP_NO_INTERACTIVE_AUTH=true`` the server never produces a
+    Google authorization URL: a missing or invalid account returns a plain
+    "account not connected" error. Read on every call so it can be toggled in
+    tests and by process env without caching.
+    """
+    return os.getenv("WORKSPACE_MCP_NO_INTERACTIVE_AUTH", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def account_not_connected_message(user_email: Optional[str]) -> str:
+    """Plain error text for an account with no usable credential."""
+    who = f" ({user_email})" if user_email else ""
+    return (
+        f"Account not connected{who}. This server does not start sign-in; "
+        "connect the account through the account administrator and retry."
+    )
+
+
 def is_external_oauth21_provider() -> bool:
     """Check if external OAuth 2.1 provider mode is enabled."""
     return get_oauth_config().is_external_oauth21_provider()
