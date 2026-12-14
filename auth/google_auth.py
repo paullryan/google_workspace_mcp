@@ -26,7 +26,11 @@ import google_auth_httplib2
 from auth.scopes import SCOPES, get_current_scopes, has_required_scopes  # noqa
 from auth.client_secrets import get_client_secrets_path, load_client_secrets_file
 from auth.oauth21_session_store import get_oauth21_session_store
-from auth.credential_store import CredentialStore, get_credential_store
+from auth.credential_store import (
+    CredentialStore,
+    get_credential_store,
+    get_refresh_lock,
+)
 from auth.gateway_identity import normalize_principal_email
 from auth.oauth_config import (
     is_oauth21_enabled,
@@ -1241,11 +1245,31 @@ def get_credentials(
         logger.info(
             f"[get_credentials] Credentials not valid. Attempting refresh. User: '{user_google_email}', Session: '{session_id}'"
         )
+        refresh_lock = get_refresh_lock(user_google_email or "")
+        waited_for_lock = not refresh_lock.acquire(blocking=False)
+        if waited_for_lock:
+            refresh_lock.acquire()
         try:
-            logger.debug(
-                "[get_credentials] Refreshing token using embedded client credentials"
-            )
-            credentials.refresh(Request())
+            # Another call may have refreshed and persisted while we waited for
+            # the lock; use that result instead of rotating the token again.
+            already_fresh = None
+            if waited_for_lock and user_google_email and not is_stateless_mode():
+                try:
+                    already_fresh = get_credential_store().get_credential(
+                        user_google_email
+                    )
+                except Exception:
+                    already_fresh = None
+            if already_fresh is not None and already_fresh.valid:
+                logger.debug(
+                    "[get_credentials] Credentials were refreshed by a concurrent call"
+                )
+                credentials = already_fresh
+            else:
+                logger.debug(
+                    "[get_credentials] Refreshing token using embedded client credentials"
+                )
+                credentials.refresh(Request())
             refreshed_email = _id_token_email(credentials)
             if (
                 user_google_email
@@ -1336,6 +1360,8 @@ def get_credentials(
                 exc_info=True,
             )
             return None  # Failed to refresh
+        finally:
+            refresh_lock.release()
     else:
         logger.warning(
             f"[get_credentials] Credentials invalid/cannot refresh. Valid: {credentials.valid}, Refresh Token: {credentials.refresh_token is not None}. User: '{user_google_email}', Session: '{session_id}'"

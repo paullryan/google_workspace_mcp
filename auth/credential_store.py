@@ -9,6 +9,8 @@ import json
 import logging
 import os
 import re
+import tempfile
+import threading
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import List, Optional
@@ -19,6 +21,58 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from google.oauth2.credentials import Credentials
 
 logger = logging.getLogger(__name__)
+
+_refresh_locks: dict[str, threading.Lock] = {}
+_refresh_locks_guard = threading.Lock()
+
+
+def get_refresh_lock(user_email: str) -> threading.Lock:
+    """Return the process-wide lock serialising token refresh for one account.
+
+    Two concurrent calls for the same account must not both rotate the refresh
+    token and race to write the credential file. The key is case-folded to match
+    how credential lookups treat email addresses.
+    """
+    key = (user_email or "").strip().lower()
+    with _refresh_locks_guard:
+        lock = _refresh_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _refresh_locks[key] = lock
+        return lock
+
+
+def atomic_write_bytes(path: str, data: bytes, mode: int = 0o600) -> None:
+    """Write ``data`` to ``path`` atomically with the given file mode.
+
+    Writes to a temp file in the same directory, fsyncs it, then os.replace()s it
+    over the target, so a concurrent reader sees either the old or the new file
+    and a crash mid-write never leaves a truncated credential file.
+    """
+    directory = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".partial")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 class CredentialStore(ABC):
@@ -241,12 +295,12 @@ class LocalDirectoryCredentialStore(CredentialStore):
         }
 
         try:
-            fd = os.open(str(creds_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(self._encode_payload(user_email, creds_data))
+            atomic_write_bytes(
+                str(creds_path), self._encode_payload(user_email, creds_data)
+            )
             logger.info(f"Stored credentials for {user_email} to {creds_path}")
             return True
-        except IOError as e:
+        except OSError as e:
             logger.error(
                 f"Error storing credentials for {user_email} to {creds_path}: {e}"
             )
