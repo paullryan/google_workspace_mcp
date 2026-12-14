@@ -1071,7 +1071,12 @@ def get_credentials(
             store = get_oauth21_session_store()
 
             session_user = store.get_user_by_mcp_session(session_id)
-            if user_google_email and session_user and session_user != user_google_email:
+            if (
+                user_google_email
+                and session_user
+                and normalize_principal_email(session_user)
+                != normalize_principal_email(user_google_email)
+            ):
                 logger.info(
                     f"[get_credentials] Session user {session_user} doesn't match requested {user_google_email}; "
                     "skipping session store"
@@ -1208,6 +1213,20 @@ def get_credentials(
 
         if session_id and not skip_session_cache:
             credentials = load_credentials_from_session(session_id)
+            if credentials and user_google_email:
+                session_email = get_oauth21_session_store().get_user_by_mcp_session(
+                    session_id
+                ) or _id_token_email(credentials)
+                if session_email and normalize_principal_email(
+                    session_email
+                ) != normalize_principal_email(user_google_email):
+                    # The session cache is keyed by session, not by account. Never
+                    # serve one account's credential for another account's request.
+                    logger.warning(
+                        "[get_credentials] Session credential belongs to a different "
+                        "account than the requested user_google_email; ignoring it."
+                    )
+                    credentials = None
             if credentials:
                 logger.debug(
                     f"[get_credentials] Loaded credentials from session for session_id '{session_id}'."
