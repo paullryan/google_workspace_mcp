@@ -32,7 +32,9 @@ from auth.oauth21_session_store import (
 from auth.oauth_config import (
     is_oauth21_enabled,
     get_oauth_config,
+    account_not_connected_message,
     is_external_oauth21_provider,
+    is_no_interactive_auth,
     is_service_account_enabled,
     is_trust_gateway_identity,
 )
@@ -710,6 +712,10 @@ def _handle_token_refresh_error(
         A user-friendly error message with instructions for reauthentication
     """
     error_str = str(error)
+
+    if is_no_interactive_auth():
+        logger.warning(f"Token refresh failed for {user_email} ({service_name})")
+        return account_not_connected_message(user_email)
 
     if (
         "invalid_grant" in error_str.lower()

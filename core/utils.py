@@ -46,6 +46,7 @@ from auth.google_auth import GoogleAuthenticationError, get_default_credentials_
 from auth.oauth_config import (
     get_transport_mode,
     is_external_oauth21_provider,
+    is_no_interactive_auth,
     is_oauth21_enabled,
     is_stateless_mode,
 )
@@ -1492,6 +1493,11 @@ def handle_http_errors(
                                     "LLM: Ask the user to authenticate via their MCP "
                                     "client's OAuth 2.1 flow and retry."
                                 )
+                        elif is_no_interactive_auth():
+                            auth_hint = (
+                                "LLM: The account may need to be reconnected by "
+                                "its administrator; do not retry authentication."
+                            )
                         else:
                             auth_hint = (
                                 "LLM: Try 'start_google_auth' with the user's email "
