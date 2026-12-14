@@ -14,6 +14,8 @@ from datetime import datetime
 from typing import List, Optional
 from urllib.parse import quote, unquote
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from google.oauth2.credentials import Credentials
 
 logger = logging.getLogger(__name__)
@@ -174,6 +176,14 @@ class LocalDirectoryCredentialStore(CredentialStore):
 
         return creds_path
 
+    def _decode_payload(self, user_email: str, raw: bytes) -> dict:
+        """Turn file bytes into the credential dict (plaintext JSON here)."""
+        return json.loads(raw.decode("utf-8"))
+
+    def _encode_payload(self, user_email: str, data: dict) -> bytes:
+        """Turn the credential dict into file bytes (plaintext JSON here)."""
+        return json.dumps(data, indent=2).encode("utf-8")
+
     def get_credential(self, user_email: str) -> Optional[Credentials]:
         """Get credentials from local JSON file."""
         creds_path = self._get_credential_path(user_email)
@@ -183,8 +193,8 @@ class LocalDirectoryCredentialStore(CredentialStore):
             return None
 
         try:
-            with open(creds_path, "r") as f:
-                creds_data = json.load(f)
+            with open(creds_path, "rb") as f:
+                creds_data = self._decode_payload(user_email, f.read())
 
             # Parse expiry if present
             expiry = None
@@ -210,7 +220,7 @@ class LocalDirectoryCredentialStore(CredentialStore):
             logger.debug(f"Loaded credentials for {user_email} from {creds_path}")
             return credentials
 
-        except (IOError, json.JSONDecodeError, KeyError) as e:
+        except (IOError, ValueError, KeyError) as e:
             logger.error(
                 f"Error loading credentials for {user_email} from {creds_path}: {e}"
             )
@@ -232,8 +242,8 @@ class LocalDirectoryCredentialStore(CredentialStore):
 
         try:
             fd = os.open(str(creds_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump(creds_data, f, indent=2)
+            with os.fdopen(fd, "wb") as f:
+                f.write(self._encode_payload(user_email, creds_data))
             logger.info(f"Stored credentials for {user_email} to {creds_path}")
             return True
         except IOError as e:
@@ -290,6 +300,72 @@ class LocalDirectoryCredentialStore(CredentialStore):
             logger.error(f"Error listing credential files in {self.base_dir}: {e}")
 
         return sorted(users)
+
+
+class EncryptedDirectoryCredentialStore(LocalDirectoryCredentialStore):
+    """Local directory store with each credential file encrypted at rest.
+
+    Same filenames and layout as ``LocalDirectoryCredentialStore``. Each file is
+    ``MAGIC || nonce(12) || AES-256-GCM ciphertext``. The account email is bound
+    in as associated data, so a file copied to another account's filename fails
+    authentication. Plaintext files are refused, never read.
+
+    Configuration:
+        WORKSPACE_MCP_CREDENTIAL_KEY_FILE — path to a file holding exactly 32
+        raw key bytes. Key and token material are never logged.
+    """
+
+    MAGIC = b"GWMCPENC1\n"
+    NONCE_LEN = 12
+    KEY_LEN = 32
+
+    def __init__(self, base_dir: Optional[str] = None, key_file: Optional[str] = None):
+        super().__init__(base_dir)
+        key_file = key_file or os.getenv("WORKSPACE_MCP_CREDENTIAL_KEY_FILE")
+        if not key_file:
+            raise ValueError(
+                "The encrypted_directory backend requires "
+                "WORKSPACE_MCP_CREDENTIAL_KEY_FILE (path to a 32-byte key file)"
+            )
+        try:
+            with open(os.path.expanduser(key_file), "rb") as f:
+                key = f.read()
+        except OSError as e:
+            raise ValueError(f"Cannot read credential key file: {e.strerror}") from None
+        if len(key) != self.KEY_LEN:
+            raise ValueError(
+                f"Credential key file must contain exactly {self.KEY_LEN} bytes "
+                f"(found {len(key)})"
+            )
+        self._aead = AESGCM(key)
+
+    def _aad(self, user_email: str) -> bytes:
+        return self.MAGIC + user_email.strip().lower().encode("utf-8")
+
+    def _decode_payload(self, user_email: str, raw: bytes) -> dict:
+        if not raw.startswith(self.MAGIC):
+            raise ValueError(
+                "credential file is not encrypted; refusing to read plaintext "
+                "while the encrypted_directory backend is enabled"
+            )
+        body = raw[len(self.MAGIC) :]
+        if len(body) <= self.NONCE_LEN:
+            raise ValueError("credential file is truncated")
+        nonce, ciphertext = body[: self.NONCE_LEN], body[self.NONCE_LEN :]
+        try:
+            plaintext = self._aead.decrypt(nonce, ciphertext, self._aad(user_email))
+        except InvalidTag:
+            raise ValueError(
+                "credential file failed authentication (wrong key or tampered)"
+            ) from None
+        return json.loads(plaintext.decode("utf-8"))
+
+    def _encode_payload(self, user_email: str, data: dict) -> bytes:
+        nonce = os.urandom(self.NONCE_LEN)
+        ciphertext = self._aead.encrypt(
+            nonce, json.dumps(data).encode("utf-8"), self._aad(user_email)
+        )
+        return self.MAGIC + nonce + ciphertext
 
 
 class GCSCredentialStore(CredentialStore):
@@ -576,10 +652,12 @@ def get_credential_store() -> CredentialStore:
             _credential_store = GCSCredentialStore()
         elif backend == "local_directory":
             _credential_store = LocalDirectoryCredentialStore()
+        elif backend == "encrypted_directory":
+            _credential_store = EncryptedDirectoryCredentialStore()
         else:
             raise ValueError(
                 f"Unsupported WORKSPACE_MCP_CREDENTIAL_STORE_BACKEND: {backend!r}. "
-                f"Expected 'local_directory' or 'gcs'."
+                f"Expected 'local_directory', 'encrypted_directory' or 'gcs'."
             )
         logger.info(f"Initialized credential store: {type(_credential_store).__name__}")
 
